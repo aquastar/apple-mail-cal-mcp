@@ -31,7 +31,7 @@ from email.header import decode_header, make_header
 from urllib.parse import unquote, urlparse
 
 SERVER_NAME = "apple-mail"
-SERVER_VERSION = "1.9.0"
+SERVER_VERSION = "1.10.0"
 APPLE_EPOCH_OFFSET = 978307200  # 2001-01-01 in unix seconds
 
 MAIL_ROOT = os.path.expanduser(os.environ.get("APPLE_MAIL_ROOT", "~/Library/Mail"))
@@ -541,6 +541,10 @@ def tool_mail_status(args):
     lines.append("Date range: %s to %s" % (fmt_date(db.to_unix(r[0])), fmt_date(db.to_unix(r[1]))))
     lines.append("Spotlight full-text: %s" % ("available" if shutil.which("mdfind") else "not available"))
     lines.append("Index opened %s" % ("read-only in place" if not db.tmpdir else "from a temp copy"))
+    icb = _icalbuddy_bin()
+    lines.append("Calendar reading: %s" % (("icalBuddy at %s (repeating events included)" % icb) if icb else
+                                           "AppleScript fallback (repeating events only show their first "
+                                           "occurrence; brew install ical-buddy to fix)"))
     return "\n".join(lines)
 
 
@@ -1461,11 +1465,117 @@ end run
 """
 
 
+# ---------- icalBuddy backend (reads EventKit directly, expands repeating events) ----------
+# Used for reading when icalBuddy is installed (brew install ical-buddy). Falls back to the
+# AppleScript code above when it is missing, or when APPLE_CAL_BACKEND=applescript.
+# APPLE_CAL_EXCLUDE: comma separated calendar names to leave out of searches by default,
+# e.g. "US Holidays,Birthdays,中国大陆节假日".
+CAL_EXCLUDE = [c.strip() for c in os.environ.get("APPLE_CAL_EXCLUDE", "").split(",") if c.strip()]
+_ICB_BULLET = "@@EV@@ "
+_ICB_SEP = "\t"
+
+
+def _icalbuddy_bin():
+    if os.environ.get("APPLE_CAL_BACKEND", "").lower() == "applescript":
+        return None
+    for p in (os.environ.get("APPLE_CAL_ICALBUDDY", ""), "/opt/homebrew/bin/icalBuddy", "/usr/local/bin/icalBuddy",
+              os.path.expanduser("~/.homebrew/bin/icalBuddy")):
+        if p and os.path.exists(p):
+            return p
+    return shutil.which("icalBuddy")
+
+
+def _run_icb(args, timeout=60):
+    res = subprocess.run([_icalbuddy_bin()] + args, capture_output=True, text=True, timeout=timeout)
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout).strip()
+        raise RuntimeError("icalBuddy failed: %s\nIf calendars are empty or access is denied, allow calendar "
+                           "access for the app running this server: System Settings > Privacy & Security > "
+                           "Calendars (Full Access)." % err)
+    return res.stdout
+
+
+def _icb_calendars():
+    """[(name, type)] from `icalBuddy calendars`."""
+    cals, cur = [], None
+    for line in _run_icb(["calendars"]).splitlines():
+        if line.startswith("• "):
+            cur = [line[2:].strip(), ""]
+            cals.append(cur)
+        elif cur is not None and line.strip().startswith("type:"):
+            cur[1] = line.split(":", 1)[1].strip()
+    return [tuple(c) for c in cals]
+
+
+def _resolve_calendars(wanted, names):
+    """Map a user filter (comma separated, alias or part of a name) to exact calendar names."""
+    out = []
+    for w in [x.strip() for x in (wanted or "").split(",") if x.strip()]:
+        w = CAL_ALIASES.get(w.lower(), w)
+        exact = [n for n in names if n == w]
+        hits = exact or [n for n in names if w.lower() in n.lower()]
+        if not hits:
+            raise ValueError("No calendar matches '%s'. Calendars: %s" % (w, ", ".join(sorted(set(names)))))
+        out += [h for h in hits if h not in out]
+    return out
+
+
+_DT_RE = re.compile(r"(\d{4}-\d{2}-\d{2})(?: at (\d{2}:\d{2}))?")
+
+
+def _parse_icb_events(text):
+    """Parse output of icalBuddy run with -sc -nc -npn -b _ICB_BULLET -ps _ICB_SEP.
+    Returns dicts: start 'YYYY-MM-DD[ HH:MM]', when (raw), title, calendar, location."""
+    rows, cal = [], ""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith(_ICB_BULLET):
+            parts = line[len(_ICB_BULLET):].split(_ICB_SEP)
+            title = parts[0].strip()
+            when = parts[1].strip() if len(parts) > 1 else ""
+            loc = _ICB_SEP.join(parts[2:]).strip() if len(parts) > 2 else ""
+            m = _DT_RE.search(when)
+            start = (m.group(1) + (" " + m.group(2) if m.group(2) else "")) if m else when
+            rows.append({"start": start, "when": when, "title": title, "calendar": cal, "location": loc})
+        elif line.strip() and i + 1 < len(lines) and set(lines[i + 1].strip()) == {"-"}:
+            cal = line.strip().rstrip(":")
+    return rows
+
+
+def _icb_search(start, end, calendar):
+    names = [n for n, _ in _icb_calendars()]
+    args = ["-sc", "-nc", "-npn", "-nrd", "-b", _ICB_BULLET, "-ps", "|" + _ICB_SEP + "|",
+            "-df", "%Y-%m-%d", "-tf", "%H:%M", "-iep", "title,datetime,location", "-po", "title,datetime,location"]
+    if calendar:
+        args += ["-ic", ",".join(_resolve_calendars(calendar, names))]
+    elif CAL_EXCLUDE:
+        args += ["-ec", ",".join(CAL_EXCLUDE)]
+    # Our end date is exclusive and icalBuddy's range is inclusive, so stop at 23:59:59 of the day before end.
+    d1 = datetime.strptime(start, "%Y-%m-%d").astimezone()
+    d2 = datetime.fromtimestamp(datetime.strptime(end, "%Y-%m-%d").timestamp() - 1).astimezone()
+    args += ["eventsFrom:%s" % d1.strftime("%Y-%m-%d %H:%M:%S %z"), "to:%s" % d2.strftime("%Y-%m-%d %H:%M:%S %z")]
+    return _parse_icb_events(_run_icb(args))
+
+
 def tool_cal_search_events(args):
     start = (args.get("start") or datetime.now().strftime("%Y-%m-%d"))[:10]
     end = (args.get("end") or "")[:10]
     if not end:
         end = datetime.fromtimestamp(time.time() + 30 * 86400).strftime("%Y-%m-%d")
+    if _icalbuddy_bin():
+        rows = _icb_search(start, end, args.get("calendar") or "")
+        q = [w.lower() for w in (args.get("query") or "").split() if w]
+        if q:
+            rows = [r for r in rows if any(w in " ".join(r.values()).lower() for w in q)]
+        rows.sort(key=lambda r: r["start"])
+        lim = int(args.get("limit") or 300)
+        lines = ["%s | %s | %s%s" % (r["when"], r["title"], r["calendar"], (" | " + r["location"]) if r["location"] else "")
+                 for r in rows[:lim]]
+        head = "%d event(s) from %s to %s (end exclusive)%s. Format: when | title | calendar | location" % (
+            len(rows), start, end, " (showing %d)" % lim if len(rows) > lim else "")
+        if CAL_EXCLUDE and not args.get("calendar"):
+            head += "\nExcluded by default: " + ", ".join(CAL_EXCLUDE)
+        return head + "\n" + "\n".join(lines)
     out = _run_osa(CAL_SEARCH_SCRIPT, [start, end, args.get("calendar") or ""], timeout=170)
     rows = [l.split("\t") for l in out.splitlines() if l.strip()]
     q = [w.lower() for w in (args.get("query") or "").split() if w]
@@ -1482,6 +1592,14 @@ def tool_cal_search_events(args):
 
 
 def tool_cal_list_calendars(args):
+    if _icalbuddy_bin():
+        cals = _icb_calendars()
+        names = [n for n, _ in cals]
+        lines = ["%s%s%s" % (n, (" (%s)" % t) if t else "",
+                             " [same name as another calendar]" if names.count(n) > 1 else "") for n, t in cals]
+        if CAL_EXCLUDE:
+            lines.append("Excluded from searches by default: " + ", ".join(CAL_EXCLUDE))
+        return "\n".join(lines)
     return _run_osa(CAL_LIST_SCRIPT, [], timeout=60)
 
 
@@ -1702,7 +1820,9 @@ TOOLS = [
     },
     {
         "name": "cal_create_event",
-        "description": ("Create an event in Apple Calendar on the user's Mac. calendar: calendar name (or an alias set in "
+        "description": ("Create an event in Apple Calendar on the user's Mac. Only call after the user has confirmed "
+                        "the calendar, title and time: shared work calendars are visible to colleagues. "
+                        "calendar: calendar name (or an alias set in "
                         "APPLE_CAL_ALIASES). start/end: 'YYYY-MM-DD HH:MM' local time "
                         "(end defaults to 1 hour later). alert_minutes_before: list, e.g. [4320] for 3 days."),
         "inputSchema": {
@@ -1723,8 +1843,10 @@ TOOLS = [
     },
     {
         "name": "cal_search_events",
-        "description": ("Search Apple Calendar on the user's Mac. start/end: YYYY-MM-DD (end exclusive, default 30 days). "
-                        "query: words, any must match title, calendar or location. calendar: part of a calendar name."),
+        "description": ("Search Apple Calendar on the user's Mac, repeating events included (via icalBuddy when "
+                        "installed). start/end: YYYY-MM-DD (end exclusive, default 30 days). "
+                        "query: words, any must match title, calendar or location. calendar: part of a calendar "
+                        "name, an alias, or several separated by commas."),
         "inputSchema": {"type": "object", "properties": {
             "start": {"type": "string"}, "end": {"type": "string"}, "query": {"type": "string"},
             "calendar": {"type": "string"}, "limit": {"type": "integer"}}},

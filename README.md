@@ -23,9 +23,9 @@ Lets Claude Code, Claude Desktop, Codex or any MCP client read and search the ma
 | `mail_send` | Send a draft opened by `mail_draft`, only after the user says so |
 | `mail_action` | Mark read or unread, flag, archive, move, delete, junk |
 | `mail_remind` | Create a reminder tied to a message |
-| `cal_search_events` | Search Apple Calendar by words, calendar and date range |
-| `cal_list_calendars` | List calendars |
-| `cal_create_event` | Create an event with location, notes and alerts |
+| `cal_search_events` | Search Apple Calendar by words, calendar and date range, repeating events included |
+| `cal_list_calendars` | List calendars with their account type |
+| `cal_create_event` | Create an event with location, notes and alerts, after the user confirms |
 | `mail_status` | Diagnostics |
 | `getnote` | Optional, read only access to Get笔记 notes if its `getnote` CLI is installed. Ignore otherwise |
 
@@ -33,7 +33,8 @@ Lets Claude Code, Claude Desktop, Codex or any MCP client read and search the ma
 
 1. Put `server.py` and `mailtools.py` in a folder, for example `~/apple-mail-cal-mcp`.
 2. Give your terminal (or Claude Desktop) **Full Disk Access** in System Settings > Privacy & Security, so it can read `~/Library/Mail`. The first draft or calendar call will also ask for Automation permission for Mail and Calendar. Allow it.
-3. Register it.
+3. Recommended: `brew install ical-buddy`. Calendar searches then read the calendar database directly, which is much faster and includes every occurrence of repeating events. Without it the server falls back to AppleScript, where a repeating event only shows if its first occurrence is in the range. The app that runs the server needs Calendars access (Full Access) in System Settings > Privacy & Security. Creating events still goes through AppleScript.
+4. Register it.
 
 Claude Code:
 
@@ -59,7 +60,7 @@ command = "python3"
 args = ["/Users/YOU/apple-mail-cal-mcp/server.py"]
 ```
 
-4. Ask "check that the apple-mail tools work" and the agent should call `mail_status`.
+5. Ask "check that the apple-mail tools work" and the agent should call `mail_status`, which also says which calendar backend is in use.
 
 ## Options
 
@@ -68,6 +69,9 @@ args = ["/Users/YOU/apple-mail-cal-mcp/server.py"]
 | `APPLE_MAIL_ROOT` | `~/Library/Mail` | Where Mail keeps its data |
 | `APPLE_MAIL_DOWNLOAD_DIR` | `~/Downloads/Claude-Mail` | Where attachments are saved |
 | `APPLE_CAL_ALIASES` | none | Short calendar names, e.g. `work=Calendar,home=Family` |
+| `APPLE_CAL_EXCLUDE` | none | Calendars left out of searches unless named, e.g. `US Holidays,Birthdays` |
+| `APPLE_CAL_ICALBUDDY` | auto | Path to icalBuddy if it is not in a standard place |
+| `APPLE_CAL_BACKEND` | auto | Set to `applescript` to ignore icalBuddy |
 
 `my_addresses.txt` (optional, see `my_addresses.example.txt`) lists extra addresses of yours so the server can tell sent mail from received mail.
 
