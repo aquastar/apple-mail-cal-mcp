@@ -1,0 +1,3 @@
+# Optional. Copy to my_addresses.txt and list your own addresses and aliases, one per line.
+# Used to tell mail you sent from mail you received. Accounts configured in Mail are detected automatically.
+you@example.com
